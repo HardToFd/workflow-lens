@@ -42,7 +42,7 @@
       && (positive ? value > 0 : value >= 0) && (!integer || Number.isSafeInteger(value));
   }
 
-  function parseScoreBasis(content) {
+  function parseScoreBasis(content, baselineOnly = false) {
     const result = { valid: false, issues: [] };
     if (typeof content !== "string") {
       result.issues.push("评分依据内容不可读取");
@@ -57,6 +57,7 @@
       return result;
     }
     for (const [label, key] of Object.entries(FIELDS)) {
+      if (baselineOnly && ["recordsChecked", "reworkChecked", "reviewEvidence", "checkedRecordCount", "checkedEventCount", "legacyMapping"].includes(key)) continue;
       const values = [...sections[0].body.matchAll(new RegExp(`^- ${label}[：:][ \\t]*([^\\r\\n]*)`, "gm"))];
       if (!values.length && key === "legacyMapping") continue;
       if (values.length !== 1) {
@@ -66,6 +67,7 @@
       result[key] = ["evidence", "reviewEvidence"].includes(key) ? values[0][1].trim() : unwrap(values[0][1]);
     }
     for (const key of ["baselineTime", "baselineTokens", "acceptanceItems", "checkedRecordCount", "checkedEventCount"]) {
+      if (baselineOnly && ["checkedRecordCount", "checkedEventCount"].includes(key)) continue;
       const raw = result[key];
       const integer = key !== "baselineTime";
       const positive = ["baselineTime", "baselineTokens", "acceptanceItems"].includes(key);
@@ -77,11 +79,12 @@
     }
     if (result.formulaVersion !== FORMULA) result.issues.push("公式版本不支持");
     for (const key of ["baselineVersion", "baselineGroup", "evidence", "reviewEvidence"]) {
+      if (baselineOnly && key === "reviewEvidence") continue;
       if (!meaningful(result[key])) result.issues.push(`${Object.keys(FIELDS).find((label) => FIELDS[label] === key)}未提供`);
     }
     if (timestamp(result.frozenAt) === null) result.issues.push("基准冻结时间必须为有效的带时区 ISO 时间");
-    if (result.recordsChecked !== "COMPLETE") result.issues.push("阶段记录尚未完整核对");
-    if (result.reworkChecked !== "COMPLETE") result.issues.push("返工事件尚未完整核对");
+    if (!baselineOnly && result.recordsChecked !== "COMPLETE") result.issues.push("阶段记录尚未完整核对");
+    if (!baselineOnly && result.reworkChecked !== "COMPLETE") result.issues.push("返工事件尚未完整核对");
     if (result.legacyMapping !== undefined && result.legacyMapping !== "COMPLETE") result.issues.push("旧返工映射尚未完成");
     result.valid = result.issues.length === 0;
     return result;

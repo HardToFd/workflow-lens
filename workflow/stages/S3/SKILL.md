@@ -17,10 +17,11 @@ description: Implement an approved plan while preserving user work and repositor
 ## 动作
 
 1. 核对工作目录、分支、基线和未提交修改。
+   首次修改业务代码前必须读取 `workflow/references/efficiency-score.md`，检查唯一评分依据中的八个基准字段、正数/整数约束、方案确认依据及冻结时间不晚于首次实施。缺失或无效时先补齐 S2 方案与基准，再实施；不得用预计实际消耗或实施后的消耗冒充已确认基准。恢复历史实施时仅保留有证据的旧基准；无证据则在 metrics.md 明确不可评分原因，继续已授权工作，不伪造历史。
 2. 按计划最小范围实现，同步补充相称的测试。
 3. 匹配周围代码的命名、注释密度和习惯，不使用全局机械规则代替判断。
-4. 按项目变更文档配置，在 `feature/<id>` 上创建或更新正式变更文档；需要集中日志的项目同步追加日志。
-5. 按逻辑单元提交，不 push；正式变更文档提交必须属于需求分支，不能只提交到联测分支。
+4. 按项目配置准备变更文档。exclude_document_files=true（缺省）时保留在work/<id>/，不加入业务仓库提交；允许提交时才使用项目document_path。skip_changelog、skip_readme缺省true，跳过对应更新；不删除已有文件或用户修改。
+5. 按授权范围和逻辑单元提交，不push。exclude_document_files、exclude_test_files缺省true，文档/测试本地保留，不进提交；SQL按授权处理。每次commit前必须按Git安全参考运行submission-check --staged，失败停止，不取消用户暂存内容或擅改历史。
 6. 记录每项计划、变更文档路径与 commit 的对应关系。
 
 ## 偏离
@@ -30,6 +31,6 @@ description: Implement an approved plan while preserving user work and repositor
 
 ## 输出
 
-代码与正式变更文档提交及 `work/<id>/impl-log.md`。不得修改无关代码或丢弃无法确认归属的现有修改。
+授权代码提交、按排除策略本地保留或提交的变更文档，以及work/<id>/impl-log.md。不得修改无关代码或丢弃无法确认归属的修改。
 
 进入 S4、返回 S2 或 BLOCKED 前，按 `workflow/references/metrics.md` 完成本轮记录；进入回路时按唯一事件 ID 登记类型、回路和证据，不在多个阶段重复累加。

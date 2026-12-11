@@ -8,8 +8,8 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from gui.server import ApiError, WorkflowWorkspace
-from workflow.workflowctl import _project_context_files
+from gui.server import ApiError, PROJECT_DELIVERY_FLAGS, WorkflowWorkspace
+from workflow.workflowctl import _project_context_files, doctor
 from workflow.delivery import SNAPSHOT, record_delivery
 
 
@@ -101,9 +101,81 @@ class ProjectSettingsTest(unittest.TestCase):
         self.assertEqual(["config/projects/imported.json"], selected)
         data = json.loads((self.root / selected[0]).read_text(encoding="utf-8"))
         self.assertTrue(data["change_tracking"]["required"])
+        self.assertEqual({key: True for key in PROJECT_DELIVERY_FLAGS}, data["delivery_policy"])
         self.assertEqual("gate_b", data["approval_policy"]["R3"])
         index = json.loads(self.index_path.read_text(encoding="utf-8"))
         self.assertEqual(["imported"], index["projects"][1]["signals"])
+
+    def test_delivery_policy_roundtrip_defaults_and_old_clients(self):
+        self.data["delivery_policy"] = {"custom": "preserve"}
+        self.write_json(self.detail_path, self.data)
+        payload = self.app.settings()
+        row = payload["projects"]["rows"][0]
+        self.assertTrue(all(row[key] for key in PROJECT_DELIVERY_FLAGS))
+        before = self.detail_path.read_bytes()
+        self.app.save_settings(payload)
+        self.assertEqual(before, self.detail_path.read_bytes())
+        for selected in PROJECT_DELIVERY_FLAGS:
+            with self.subTest(flag=selected):
+                payload = self.app.settings()
+                expected = {key: key != selected for key in PROJECT_DELIVERY_FLAGS}
+                payload["projects"]["rows"][0].update(expected)
+                saved = self.app.save_settings(payload)
+                self.assertEqual(expected, {key: saved["projects"]["rows"][0][key] for key in PROJECT_DELIVERY_FLAGS})
+                data = json.loads(self.detail_path.read_text(encoding="utf-8"))
+                self.assertEqual("preserve", data["delivery_policy"]["custom"])
+                self.assertFalse(data["delivery_policy"][selected])
+                self.assertEqual(self.data["change_tracking"], data["change_tracking"])
+                for key, label in PROJECT_DELIVERY_FLAGS.items():
+                    self.assertIn("- {}: {}".format(label, "是" if expected[key] else "否"), self.markdown_path.read_text(encoding="utf-8"))
+        payload = self.app.settings()
+        for key in PROJECT_DELIVERY_FLAGS:
+            payload["projects"]["rows"][0].pop(key)
+        payload["projects"]["rows"][0]["commands"] = ["old-client-command"]
+        saved = self.app.save_settings(payload)
+        self.assertEqual(expected, {key: saved["projects"]["rows"][0][key] for key in PROJECT_DELIVERY_FLAGS})
+
+    def test_delivery_policy_rejects_non_boolean_values(self):
+        before = self.detail_path.read_bytes()
+        for key in PROJECT_DELIVERY_FLAGS:
+            for invalid in (None, "false", 0, [], {}):
+                with self.subTest(flag=key, value=invalid):
+                    payload = self.app.settings()
+                    payload["projects"]["rows"][0][key] = invalid
+                    self.assert_status(400, lambda: self.app.save_settings(payload))
+                    self.assertEqual(before, self.detail_path.read_bytes())
+        for invalid in (None, [], {"skip_readme": "false"}, {"exclude_test_files": 0}):
+            data = dict(self.data, delivery_policy=invalid)
+            self.write_json(self.detail_path, data)
+            self.assert_status(409, self.app.settings)
+            self.assertIn("demo delivery_policy must contain boolean settings", doctor(self.root)["errors"])
+
+    def test_desktop_delivery_options_load_switch_and_save(self):
+        import importlib
+        import sys
+        import tkinter as tk
+        from gui import server
+
+        with patch.dict(sys.modules, {"server": server}):
+            desktop = importlib.import_module("gui.desktop")
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        payload = self.app.settings()
+        dialog = desktop.SettingsDialog(root, self.app, payload, lambda: None)
+        dialog.withdraw()
+        self.assertTrue(all(variable.get() for variable in dialog.project_delivery_vars.values()))
+        dialog.project_rows.append(dict(dialog.project_rows[0], name="other"))
+        for variable in dialog.project_delivery_vars.values():
+            variable.set(False)
+        dialog._store_project_form()
+        dialog._load_project(1)
+        self.assertTrue(all(variable.get() for variable in dialog.project_delivery_vars.values()))
+        dialog._load_project(0)
+        self.assertFalse(any(variable.get() for variable in dialog.project_delivery_vars.values()))
+        payload["projects"]["rows"] = dialog.project_rows[:1]
+        saved = self.app.save_settings(payload)
+        self.assertFalse(any(saved["projects"]["rows"][0][key] for key in PROJECT_DELIVERY_FLAGS))
 
     def test_readonly_external_source_is_preserved_when_editing_other_project(self):
         legacy = copy.deepcopy(self.data)
@@ -191,8 +263,17 @@ class ProjectSettingsTest(unittest.TestCase):
         payload = self.app.settings()
         self.assertEqual(["old-command"], payload["projects"]["rows"][0]["commands"])
         payload["projects"]["rows"][0]["commands"] = ["compat-command"]
+        expected = {"skip_changelog": False, "skip_readme": True, "exclude_test_files": False, "exclude_document_files": True}
+        payload["projects"]["rows"][0].update(expected)
         before = self.detail_path.read_bytes()
-        self.app.save_settings(payload)
+        saved = self.app.save_settings(payload)
+        self.assertEqual(expected, {key: saved["projects"]["rows"][0][key] for key in PROJECT_DELIVERY_FLAGS})
+        payload = self.app.settings()
+        for key in PROJECT_DELIVERY_FLAGS:
+            payload["projects"]["rows"][0].pop(key)
+        payload["projects"]["rows"][0]["commands"] = ["compat-command", "old-client-command"]
+        saved = self.app.save_settings(payload)
+        self.assertEqual(expected, {key: saved["projects"]["rows"][0][key] for key in PROJECT_DELIVERY_FLAGS})
         self.assertIn("compat-command", self.markdown_path.read_text(encoding="utf-8"))
         self.assertEqual(before, self.detail_path.read_bytes())
         self.assertFalse(self.index_path.exists())

@@ -50,7 +50,7 @@ PROJECT_FIELDS = {
 ARTIFACTS = [
     ("prd", "PRD"),
     ("state.md", "状态"),
-    ("metrics.md", "效率度量"),
+    ("metrics.md", "过程度量"),
     ("analysis.md", "分析"),
     ("questions.md", "闸口 A"),
     ("plan.md", "方案"),
@@ -78,6 +78,12 @@ SKILL_SOURCE_TYPES = {
     "diagnostic": "扫描诊断",
 }
 CAPABILITY_MODES = ("自动检测", "档位1", "档位2", "档位3")
+PROJECT_DELIVERY_FLAGS = {
+    "skip_changelog": "跳过 CHANGELOG 更新",
+    "skip_readme": "跳过 README 更新",
+    "exclude_test_files": "Git 提交时排除测试文件",
+    "exclude_document_files": "Git 提交时排除文档文件（SQL除外）",
+}
 SKIP_SKILL_DIRS = frozenset((".git", ".tmp", "__pycache__", "cache", "node_modules", "staging", "tmp"))
 
 
@@ -1868,6 +1874,12 @@ class WorkflowWorkspace:
                 index += 1
         if not commands:
             raise ApiError(409, "项目验证命令为空: " + name)
+        delivery_policy = {}
+        for key, label in PROJECT_DELIVERY_FLAGS.items():
+            value = fields.get(label, (-1, "是"))[1]
+            if value not in ("是", "否"):
+                raise ApiError(409, label + "必须为是或否")
+            delivery_policy[key] = value == "是"
         return {
             "name": name,
             "path": self._unwrap_code(fields["路径"][1]),
@@ -1876,6 +1888,7 @@ class WorkflowWorkspace:
             "branch_model": fields["分支模型"][1],
             "extension": fields.get("流程扩展", (-1, "无"))[1] or "无",
             "integration": fields.get("联测方式", (-1, ""))[1],
+            **delivery_policy,
         }
 
     def _parse_projects(self, content: str) -> Tuple[List[Dict[str, Any]], List[str], List[Tuple[str, int, int]]]:
@@ -1893,6 +1906,11 @@ class WorkflowWorkspace:
         return projects, lines, project_sections
 
     def _json_project_row(self, data: Dict[str, Any]) -> Dict[str, Any]:
+        delivery_policy = data.get("delivery_policy", {})
+        if not isinstance(delivery_policy, dict) or any(
+            not isinstance(delivery_policy.get(key, True), bool) for key in PROJECT_DELIVERY_FLAGS
+        ):
+            raise ApiError(409, "JSON 项目 delivery_policy 必须包含布尔设置")
         branch = data.get("branch_model", {})
         dual = data.get("dual_baseline", {})
         conventions = data.get("conventions", [])
@@ -1920,6 +1938,7 @@ class WorkflowWorkspace:
             "specifications": "、".join(self._code(value) for value in conventions) or "无，遵循仓库既有代码风格",
             "commands": list(commands), "branch_model": branch_text.replace("<id>", "<需求id>"),
             "extension": ", ".join(extensions) or "无", "integration": dual.get("integration", ""),
+            **{key: delivery_policy.get(key, True) for key in PROJECT_DELIVERY_FLAGS},
         }
 
     def _project_settings_snapshot(self, markdown: str) -> Tuple[List[Dict[str, Any]], str, Optional[Dict[str, Any]]]:
@@ -2053,6 +2072,7 @@ class WorkflowWorkspace:
             "branch_model": "",
             "extension": "无",
             "integration": "",
+            **{key: True for key in PROJECT_DELIVERY_FLAGS},
         }
 
     def _capability_setting(self, content: str) -> Tuple[List[str], Optional[int], str]:
@@ -2240,6 +2260,9 @@ class WorkflowWorkspace:
         if not isinstance(command_values, list) or not 1 <= len(command_values) <= 20:
             raise ApiError(400, "验证命令必须为 1～20 条")
         commands = [self._clean_setting(value, "验证命令", 1000) for value in command_values]
+        delivery_policy = {key: item[key] for key in PROJECT_DELIVERY_FLAGS if key in item}
+        if any(not isinstance(value, bool) for value in delivery_policy.values()):
+            raise ApiError(400, "文档与提交设置必须为布尔值")
         return {
             "name": name,
             "path": path_value,
@@ -2247,6 +2270,7 @@ class WorkflowWorkspace:
             "commands": commands,
             "branch_model": branch_model,
             "_path_key": os.path.normcase(str(project_path.resolve())),
+            **delivery_policy,
         }
 
     def _update_project_section(self, section_lines: List[str], item: Dict[str, Any]) -> List[str]:
@@ -2256,8 +2280,14 @@ class WorkflowWorkspace:
             "路径": self._code(item["path"]),
             "规范文件": item["specifications"],
             "分支模型": item["branch_model"],
+            **{label: "是" if item.get(key, True) else "否" for key, label in PROJECT_DELIVERY_FLAGS.items()},
         }
         for label, value in replacements.items():
+            if label not in fields:
+                if section_lines and not section_lines[-1].endswith(("\r", "\n")):
+                    section_lines[-1] += newline
+                section_lines.append("- {}: {}{}".format(label, value, newline))
+                continue
             index = fields[label][0]
             ending = section_lines[index][len(self._line_body(section_lines[index])) :]
             section_lines[index] = "- {}: {}{}".format(label, value, ending or newline)
@@ -2295,6 +2325,8 @@ class WorkflowWorkspace:
                 newline,
             ]
         )
+        lines.extend("- {}: {}{}".format(label, "是" if item.get(key, True) else "否", newline)
+                     for key, label in PROJECT_DELIVERY_FLAGS.items())
         return lines
 
     def _prepare_projects(self, content: str, payload: Any) -> str:
@@ -2323,6 +2355,8 @@ class WorkflowWorkspace:
             if name not in current_by_name:
                 continue
             existing = current_by_name[name]
+            for key in PROJECT_DELIVERY_FLAGS:
+                item.setdefault(key, existing[key])
             if "dual-baseline-test" in existing["extension"]:
                 required = ("origin/master", "origin/dev", "feature/<需求id>", "test/<需求id>")
                 if any(value not in item["branch_model"] for value in required) or not existing["integration"]:
@@ -2344,7 +2378,7 @@ class WorkflowWorkspace:
             existing = current_by_name[name]
             changed = any(
                 item[key] != existing[key]
-                for key in ("path", "specifications", "commands", "branch_model")
+                for key in ("path", "specifications", "commands", "branch_model", *PROJECT_DELIVERY_FLAGS)
             )
             if changed:
                 lines[start:end] = self._update_project_section(lines[start:end], item)
@@ -2387,6 +2421,11 @@ class WorkflowWorkspace:
                 data["dual_baseline"].update({"test_base": match[3], "test_branch": match[4]})
         data.setdefault("branch_model", {}).update(values)
         data.update({"path": row["path"], "conventions": conventions, "verification": row["commands"]})
+        current_policy = data.get("delivery_policy", {})
+        updates = {key: row[key] for key in PROJECT_DELIVERY_FLAGS
+                   if key in row and row[key] != current_policy.get(key, True)}
+        if updates:
+            data.setdefault("delivery_policy", {}).update(updates)
 
     def _json_projects_markdown(self, content: str, index: Dict[str, Any], details: Dict[str, Dict[str, Any]], old_paths: Dict[str, str]) -> str:
         lines, sections = self._markdown_sections(content)
@@ -2484,6 +2523,7 @@ class WorkflowWorkspace:
                 original = None
                 data = {"schema_version": 1, "name": name, "stack": [], "extensions": [],
                         "change_tracking": {"required": True, "document_path": "docs/changes/<id>.md"},
+                        "delivery_policy": {key: True for key in PROJECT_DELIVERY_FLAGS},
                         "approval_policy": {"R0": "auto", "R1": "gate_b", "R2": "gate_b", "R3": "gate_b"},
                         "process_artifacts_in_repository": False}
                 entries[name] = {"name": name, "path": row["path"], "signals": [name], "detail": path.relative_to(self.root).as_posix()}

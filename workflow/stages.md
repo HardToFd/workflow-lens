@@ -1,5 +1,7 @@
 # 主线环节索引（兼容性参考）
 
+交付范围以项目delivery_policy和当前阶段Skill为准。exclude_document_files/exclude_test_files默认true；下文文档“提交/hash/移植”仅适用于允许交付的文档，其他文档保留work/<id>/并标LOCAL_ONLY，不要求提交。测试本地运行但排除交付。commit、移植及push前必须执行Git安全参考中的submission-check。
+
 > 新入口通过 `workflow/workflowctl.py context <id>` 选择 `workflow/stages/S1～S6/SKILL.md`。代理只加载当前阶段 Skill；本文不再是启动必读文件。
 
 每个环节四要素:**职责 / 输入 / 输出 / 完成判据**。产物字段模板统一见 `artifacts.md`。`config/skills.md` 是运行时挂载表，代理只加载当前阶段中状态为“启用”的技能。目标项目注册项(`config/projects.md`)声明的流程扩展仍在**现有环节内部**执行,其完成判据并入所属环节,不新增阶段。每次阶段尝试先运行 `metrics-start`，退出前统一写 `work/<id>/metrics.md`。
@@ -31,7 +33,7 @@
   3. **存在无法确认属于本需求的未提交修改 → 立即 BLOCKED**,报告给人;**禁止**自动 `stash`/`reset`/`checkout -f`/丢弃任何修改
   4. 新建 worktree 的分支起点必须等于并发隔离前置步骤解析出的基线 commit;恢复既有 worktree 时核对提交集合属于本需求
   5. 项目状态表记录的目标路径/分支与实际不一致时立即 BLOCKED,不擅自复用、覆盖或改签归属
-- **输出**:分支上的代码与正式变更文档 + `work/<id>/impl-log.md`(完成项对照表 + 文档提交 + 偏离记录)
+- **输出**:允许交付的代码 + 按策略本地保留或提交的文档 + `work/<id>/impl-log.md`（文档LOCAL_ONLY或真实提交记录）。
 - **完成判据**:plan.md 改动清单全部处理;每条偏离已记录并分级
 - **纪律**:遵守目标项目注册项中声明的规范文件;**实质性偏离(范围扩大/数据结构变化)必须回闸口B**,细节微调记录即可;不动无关代码
 
@@ -48,7 +50,7 @@
 - **联测子步骤(仅当项目注册启用 `dual-baseline-test`)**:本地验证满足完成判据后,按 `workflow/extensions/dual-baseline-test.md` 执行 dev 联测,联测状态记入 state.md 项目状态表的"联测状态"列。**联测不是独立阶段,主阶段始终为 S4**。
 - **完成判据**(进入 S5 的条件):
   - 项目配置 `advisory_verification` 列出的全仓参考性检查不参与流转判定;其余项目注册验证项按四态规则判定
-  - 项目配置要求的正式变更文档和集中日志均已存在并与实际改动一致;启用双基线联测时,文档提交已移植到本轮 test 分支并有 hash 证据
+  - 按更新与排除策略检查本地文档内容；仅允许交付的文档才要求test移植hash，LOCAL_ONLY不要求提交；submission-check通过。
   - 所有验证项为 `PASS`,或存在 `NOT_RUN` 但已取得人类明确确认;**`NOT_RUN` 永远不得记为 `PASS`**;存在 `FAIL`/`BLOCKED` 时不得进入 S5
   - 启用联测的项目:还须联测状态为 `PASS`(或 `NOT_RUN` 已获确认),否则 S4 未完成
 - **纪律**:结果如实记录;禁止删测试/放宽断言换通过。无 shell 能力时按协议降级(生成命令清单请人执行,人执行前相关项均为 `NOT_RUN`)

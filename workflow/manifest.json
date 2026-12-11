@@ -45,10 +45,19 @@
     "collector": "workflow/token_usage.py",
     "auto_collect_on_record": true,
     "codex_source": "token_count.info.last_token_usage",
+    "antigravity_source": "brain/<id>/.system_generated/logs/transcript.jsonl",
+    "claude_code_source": "projects/**/<session>.jsonl assistant message.usage",
     "omp_source": "assistant usage and model_usage",
     "runtime_priority": [
       "codex",
+      "antigravity",
+      "claude_code",
       "omp"
+    ],
+    "core_signals": [
+      "stage_duration",
+      "s4_block_rate",
+      "rework_types"
     ],
     "display_timezone": "UTC+08:00",
     "target_repository_commit": "forbidden",
@@ -146,7 +155,8 @@
       "references": [
         "workflow/references/gates.md",
         "workflow/references/impact-visualization.md",
-        "workflow/references/verification-environment.md"
+        "workflow/references/verification-environment.md",
+        "workflow/references/efficiency-score.md"
       ]
     },
     "S3": {
@@ -168,7 +178,8 @@
       ],
       "references": [
         "workflow/references/git-safety.md",
-        "workflow/references/worktrees.md"
+        "workflow/references/worktrees.md",
+        "workflow/references/efficiency-score.md"
       ]
     },
     "S4": {
@@ -233,9 +244,20 @@
       ],
       "references": [
         "workflow/references/artifact-retention.md",
-        "workflow/references/worktrees.md"
+        "workflow/references/worktrees.md",
+        "workflow/references/efficiency-score.md"
       ]
     }
+  },
+  "fast_track": {
+    "document": "work/<id>/fast-track.md",
+    "reference": "workflow/references/fast-track.md",
+    "kinds": [
+      "readonly",
+      "hotfix",
+      "ops_script"
+    ],
+    "max_hotfix_changed_lines": 10
   },
   "lifecycle": {
     "state": [

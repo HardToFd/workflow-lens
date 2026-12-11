@@ -20,7 +20,7 @@ description: Verify the implementation against project commands, acceptance crit
 1. 执行项目注册的必需检查和测试。占位命令按 `plan.md` 与实际 diff 展开为精确文件、包或测试过滤条件，在 `verify.md` 保存可复跑命令；PHP 至少覆盖变更文件语法与对应定向测试，测试入口须先确认确能执行这些断言。项目配置 `advisory_verification` 中的全仓命令仅作参考，其结果不参与 S4 完成判据。
 2. 逐条核对验收标准并保存可复核证据。对 S1/S2 的真实合同样例和原失败 payload，回归结构、ID 关联、嵌套类型、数据粒度及异常/测试输出边界；未获得真实样例或未在目标环境执行的项继续保留缺口，不用源码合同 PASS 覆盖真实联测 NOT_RUN。
 3. 以评审者视角检查完整 diff、计划偏离和适用 Rubric。
-4. 检查项目配置要求的正式变更文档和集中日志：路径存在、内容覆盖实际改动、包含验证与回滚信息，并记录对应提交 hash。
+4. 检查变更文档内容、验证与回滚信息。exclude_document_files=true时检查work/<id>/本地文档并标记LOCAL_ONLY，不要求提交hash或移植；允许提交时才检查项目路径和hash。skip_changelog、skip_readme缺省true；exclude_test_files不免除本地测试。按Git安全参考运行submission-check历史检查，覆盖基线到HEAD的全部提交和最终差异。
 5. 每项只能记录 `PASS`、`FAIL`、`NOT_RUN` 或 `BLOCKED`。
 6. 需求实现验证 `FAIL` 返回 S3，并将已有 `delivery.md` 标为 `- 交付状态: STALE`、旧补丁移入 `delivery/history/`；`BLOCKED` 停止当前项目。必需项 `NOT_RUN` 需要补跑或适用范围内已有/新增的明确风险接受；参考项不制造流转阻塞。环境原因与实现失败分开记录，不把环境故障自动计为代码回修。
 
@@ -34,7 +34,7 @@ description: Verify the implementation against project commands, acceptance crit
 
 向 `work/<id>/verify.md` 追加当前项目和轮次的小节。除参考性检查外，全部 PASS，或所有 NOT_RUN 已有明确风险确认，才能进入 S5。
 
-变更文档检查未通过时不得进入 S5；启用 `dual-baseline-test` 的项目还必须证明变更文档提交已被移植到本轮 test 分支。
+变更文档检查未通过不得进入S5；只有允许提交文档时，双基线项目才要求文档移植证据。LOCAL_ONLY文档不移植，不作为漏提交失败。
 
 启用了扩展的项目还必须满足扩展自己的完成判据；未启用时不得加载其详细规则。
 

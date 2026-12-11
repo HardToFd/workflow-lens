@@ -51,6 +51,23 @@ function taskFixture(content = metricsFixture) {
   };
 }
 
+test("CLI scoring shares dashboard output, checks only baseline before implementation, and rejects active timers", () => {
+  const { execFileSync } = require("node:child_process");
+  const task = taskFixture();
+  const run = (metrics, activeTimers = []) => JSON.parse(execFileSync(process.execPath,
+    [path.join(__dirname, "../../workflow/efficiency_check.js")], {
+      input: JSON.stringify({ metrics, lifecycle: task.lifecycle, startedAt: "2026-09-07T10:00:00+08:00", activeTimers }), encoding: "utf8",
+    }));
+  const result = run(metricsFixture);
+  assert.equal(result.score, scoring.scoreTask(task).score);
+  assert.equal(result.status, "SCORED");
+  const pending = run(metricsFixture.replaceAll("COMPLETE", "PENDING"));
+  assert.equal(pending.baseline.valid, true);
+  assert.equal(pending.status, "NOT_AVAILABLE");
+  assert.equal(run(metricsFixture, ["S6-active.json"]).status, "NOT_AVAILABLE");
+  assert.equal(run(metricsFixture.replace("2026-09-07T08:00:00", "2026-09-08T08:00:00")).baseline.valid, false);
+});
+
 test("actual artifact loading parses the score basis for the pure scoring module", async () => {
   const priorFetch = globalThis.fetch;
   const priorScoring = globalThis.WorkflowEfficiency;

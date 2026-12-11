@@ -8,7 +8,7 @@ from pathlib import Path
 from tkinter import filedialog, messagebox, scrolledtext, ttk
 from typing import Any, Dict, List, Optional
 
-from server import ApiError, STAGES, WorkflowWorkspace, default_workspace
+from server import ApiError, PROJECT_DELIVERY_FLAGS, STAGES, WorkflowWorkspace, default_workspace
 
 
 INK = "#18221f"
@@ -919,6 +919,12 @@ class SettingsDialog(tk.Toplevel):
         WorkflowDesk._style_input(self.project_branch)
         self.project_branch.pack(fill="x", pady=(6, 0))
 
+        ttk.Label(project_form, text="文档与提交", style="Muted.TLabel").pack(anchor="w", pady=(12, 6))
+        self.project_delivery_vars = {key: tk.BooleanVar(value=True) for key in PROJECT_DELIVERY_FLAGS}
+        for key, label in PROJECT_DELIVERY_FLAGS.items():
+            ttk.Checkbutton(project_form, text=label, variable=self.project_delivery_vars[key]).pack(anchor="w", pady=3)
+        ttk.Label(project_form, text="测试保留在本地，并按验证命令运行。", style="Muted.TLabel").pack(anchor="w", pady=(6, 0))
+
         def scroll_project(event) -> str:
             self.project_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
             return "break"
@@ -980,6 +986,7 @@ class SettingsDialog(tk.Toplevel):
         row["specifications"] = " ".join(self.project_specs.get("1.0", "end-1c").splitlines()).strip()
         row["commands"] = [line.strip() for line in self.project_commands.get("1.0", "end-1c").splitlines() if line.strip()]
         row["branch_model"] = " ".join(self.project_branch.get("1.0", "end-1c").splitlines()).strip()
+        row.update({key: variable.get() for key, variable in self.project_delivery_vars.items()})
 
     def _load_project(self, index: int) -> None:
         row = self.project_rows[index]
@@ -992,6 +999,8 @@ class SettingsDialog(tk.Toplevel):
         self._replace_text(self.project_specs, row["specifications"])
         self._replace_text(self.project_commands, "\n".join(row["commands"]))
         self._replace_text(self.project_branch, row["branch_model"])
+        for key, variable in self.project_delivery_vars.items():
+            variable.set(row.get(key, True))
 
     def _select_project(self, _event=None) -> None:
         selection = self.project_list.curselection()

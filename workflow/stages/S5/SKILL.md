@@ -14,13 +14,13 @@ description: Deliver a verified branch or patch with review-ready evidence.
 
 ## 动作
 
-1. 核对分支、HEAD、工作区和预期提交集合。
+1. 核对分支、HEAD、工作区及提交集合。delivery_policy四项开关缺省true，文档/测试本地保留，排除提交、push、MR和补丁；SQL按授权处理。必须对实际交付分支执行Git安全参考的submission-check历史检查，失败不得交付。当前用户明确范围优先，不操作用户暂存内容或擅改历史。
 2. 先按当前方案、HEAD 与本轮验证生成文件清单、MR/PR 描述及需要的 patch；旧交付物按原字节保留到历史目录，当前摘要不得混入失效合同。
 3. 提供需求摘要、实现摘要、验证证据、评审重点、部署和回滚注意。
-4. 在交付说明中列出正式变更文档路径、集中日志路径（如有）及其验证结论。
+4. 在交付说明中列出正式变更文档路径、实际要求更新的集中日志路径及验证结论；跳过的文档和仅保留本地的测试记录策略依据，不能冒充已提交。
 5. 跨项目需求明确合并顺序。
 6. 核对当前交付与 `plan.md`、`impl-log.md`、`verify.md` 一致后，在 `delivery.md` 顶部写 `- 交付状态: CURRENT`，执行 `python workflow/workflowctl.py delivery-record <id>` 登记当前内容快照。
-7. push、创建 MR/PR、发送补丁或进入 Gate C 前执行 `python workflow/workflowctl.py delivery-check <id>`，必须为 CURRENT；有权限时按已授权范围交付。STALE 须重新核对和生成，UNVERIFIED 须先核对现有材料再登记，不得用重复登记代替真实复核。
+7. push、创建MR/PR、发送补丁或进入Gate C前执行delivery-check <id>，必须CURRENT，并按Git安全参考运行submission-check --base <已核对基线SHA> --head HEAD。补丁须取自通过检查的范围并复核实际路径。STALE重做材料，UNVERIFIED先核对再登记；快照CURRENT不能代替提交路径检查。
 
 ## 闸口 C
 

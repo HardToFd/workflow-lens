@@ -253,7 +253,7 @@ function lifecycleEvidence(task) {
 
 function classifyCategory(task) {
   const value = `${task.id} ${task.title}`.toLowerCase();
-  if (/feature|产品|功能|交互|creative|content/.test(value)) return "产品功能";
+  if (/campaign|material|ad|投放|素材/.test(value)) return "核心业务";
   if (/dashboard|report|看板|报表|素材汇总/.test(value)) return "报表与看板";
   if (/queue|队列|click|同步|orgid/.test(value)) return "数据链路";
   if (/alert|预警|监控/.test(value)) return "监控告警";

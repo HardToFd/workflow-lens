@@ -52,6 +52,11 @@ class ContextRoutingTests(unittest.TestCase):
             "| skills/security-baseline.md | S3,S4 | 总是 | 启用 |\n", encoding="utf-8")
         for name in ("analysis.md", "plan.md", "impl-log.md", "verify.md", "delivery.md"):
             (self.task / name).write_text("# fixture\n", encoding="utf-8")
+        (self.task / "metrics.md").write_text(
+            "## 综合效率评分依据\n- 公式版本：efficiency-v1\n- 基准版本：test-v1\n"
+            "- 基准分组：isolated-test\n- 基准耗时秒数：7200\n- 基准Token：3000000\n"
+            "- 验收项数：6\n- 基准冻结时间：2026-01-01T00:00:00+08:00\n"
+            "- 基准依据：test plan approved before implementation\n", encoding="utf-8")
 
     def write_state(self, stage, table):
         path = self.task / "state.md"
@@ -282,6 +287,36 @@ class ContextRoutingTests(unittest.TestCase):
         self.write_state("S3", "| 项目 | 阶段 | 行状态 |\n|---|---|---|\n"
                          "| project-worker | S3 | 进行中 |\n| project-report | S3 | 进行中 |")
         return ("project-worker", "project-report")
+
+    def test_first_implementation_requires_baseline_without_creating_timer(self):
+        names = self.two_active_projects()
+        document = self.task / "metrics.md"
+        original = document.read_text(encoding="utf-8")
+        for content in ("", original.replace("2026-01-01", "2099-01-01"),
+                        original.replace("基准Token：3000000", "基准Token：0")):
+            document.write_text(content, encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "首次 S3"):
+                start_stage_metrics("demo", self.root, None, None, names[0])
+            self.assertFalse(list((self.task / "scratch/metrics").glob("*-active.json")))
+        document.write_text(original, encoding="utf-8")
+        self.assertTrue(start_stage_metrics("demo", self.root, None, None, names[0])["ok"])
+
+    def test_historical_implementation_reports_missing_baseline_without_blocking(self):
+        names = self.two_active_projects()
+        (self.task / "metrics.md").write_text("## S3 · 尝试 1\n- 结果：PASS\n", encoding="utf-8")
+        result = start_stage_metrics("demo", self.root, None, None, names[0])
+        self.assertTrue(result["ok"])
+        self.assertFalse(result["efficiency_check"]["baseline"]["valid"])
+
+    def test_score_failure_does_not_lose_saved_metrics(self):
+        names = self.two_active_projects()
+        start_stage_metrics("demo", self.root, None, None, names[0])
+        with patch("workflow.efficiency.subprocess.run", side_effect=OSError("node unavailable")):
+            result = self.record_metrics(names[0])
+        self.assertTrue(result["ok"])
+        self.assertEqual(result["efficiency_check"]["status"], "NOT_AVAILABLE")
+        self.assertIn("## S3 · 尝试 1", (self.task / "metrics.md").read_text(encoding="utf-8"))
+        self.assertFalse(list((self.task / "scratch/metrics").glob("*-active.json")))
 
     def test_metrics_default_target_follows_context_and_wrong_stage_is_rejected(self):
         self.write_state("S3", "| 项目 | 阶段 | 行状态 |\n|---|---|---|\n"

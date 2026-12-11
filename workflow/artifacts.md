@@ -1,5 +1,7 @@
 # 产物归属与格式(文件系统即数据库)
 
+文档/测试是否交付以delivery_policy为准，exclude_document_files/exclude_test_files缺省true。以下模板中的文档提交hash和移植证据仅对允许交付的文档填写；排除时填写LOCAL_ONLY及work/<id>/中的本地路径，不伪造hash、不要求提交。文档与测试不随业务patch/MR/push交付，SQL按需求授权处理。
+
 ## 目录归属总则
 
 ```

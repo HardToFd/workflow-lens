@@ -13,25 +13,57 @@ from typing import Any, Dict, List, Optional
 try:
     from .core import MANIFEST, STAGES, can_transition, stage_definition, validate_task_id
     from .delivery import check_delivery, record_delivery
+    from .submission import check_submission
     from .lifecycle import read_lifecycle
     from .rework import check_rework, record_rework
     from .metrics_store import metrics_lock
+    from .metrics_summary import summarize_metrics
+    from .efficiency import check_efficiency
+    from .sync_merged import sync_merged
+    from .fast_track import (
+        close_fast_track,
+        escalate_fast_track,
+        fast_track_doc_path,
+        read_fast_track,
+        start_fast_track,
+    )
     from .token_usage import (
         collect_runtime_usage,
+        current_antigravity_conversation_ids,
+        current_claude_session_files,
+        current_claude_session_ids,
         current_codex_session_ids,
         current_omp_session_files,
+        default_antigravity_dir,
+        default_claude_dir,
         default_codex_home,
     )
 except ImportError:
     from core import MANIFEST, STAGES, can_transition, stage_definition, validate_task_id
     from delivery import check_delivery, record_delivery
+    from submission import check_submission
     from lifecycle import read_lifecycle
     from rework import check_rework, record_rework
     from metrics_store import metrics_lock
+    from metrics_summary import summarize_metrics
+    from efficiency import check_efficiency
+    from sync_merged import sync_merged
+    from fast_track import (
+        close_fast_track,
+        escalate_fast_track,
+        fast_track_doc_path,
+        read_fast_track,
+        start_fast_track,
+    )
     from token_usage import (
         collect_runtime_usage,
+        current_antigravity_conversation_ids,
+        current_claude_session_files,
+        current_claude_session_ids,
         current_codex_session_ids,
         current_omp_session_files,
+        default_antigravity_dir,
+        default_claude_dir,
         default_codex_home,
     )
 
@@ -216,6 +248,20 @@ def _metrics_path(root: Path, task_id: str) -> Path:
     return root / "work" / task_id / "metrics.md"
 
 
+def efficiency_status(task_id: str, root: Path, started_at: Optional[str] = None) -> Dict[str, Any]:
+    valid, reason = validate_task_id(task_id)
+    if not valid:
+        raise ValueError(reason)
+    try:
+        return check_efficiency(task_id, root, started_at or _metric_now(),
+                                check_delivery(task_id, root, state_for(task_id, root)))
+    except (OSError, ValueError):
+        # 辅助检查不得把已经持久化成功的阶段记录变成命令失败。
+        return {"status": "NOT_AVAILABLE", "score": None,
+                "baseline": {"valid": False, "issues": ["评分材料读取失败，请检查状态和交付记录"]},
+                "reasons": ["评分材料读取失败，请检查状态和交付记录"]}
+
+
 def _metrics_template(task_id: str) -> str:
     return """# 需求过程度量：{task_id}
 
@@ -224,7 +270,7 @@ def _metrics_template(task_id: str) -> str:
 ## 统一口径
 
 - 开始和结束时间统一显示为 UTC+8 的 ISO 8601 时间（`+08:00`），实际时刻和墙钟用时不变。
-- 有效 Codex session id 优先从 `token_count.info.last_token_usage` 自动采集并去重；否则 OMP 从当前主 session 及其嵌套 agent 的 assistant `usage` / `model_usage` 按阶段窗口汇总。其他环境可显式传入精确值。`cached input` 是 input 的子集，`reasoning` 是 output 的子集，总量不得重复相加。取不到精确值时写 `NOT_AVAILABLE`，不得用 0 冒充。
+- 自动采集优先级：Codex（`token_count.info.last_token_usage`）→ Antigravity（`transcript.jsonl`）→ Claude Code（`message.usage`）→ OMP（`usage` / `model_usage`），按阶段窗口去重汇总。其他环境可显式传入精确值。`cached input` 是 input 的子集，`reasoning` 是 output 的子集，总量不得重复相加。取不到精确值时写 `NOT_AVAILABLE`，不得用 0 冒充。
 - 回流用 `rework-record` 登记唯一事件及类型/回路/验收证据；同一事件经过多个阶段不重复计数，只有实现缺陷的 S4→S3 事件计入 L1。
 - 旧返工次数、产出/返工单元和效率比仅作兼容字段，不对阶段数字取 max 或求和推断事件数，不将单元比作为质量或效率排名。
 - 用时是 `metrics-start` 至阶段退出的墙钟区间，含等待；并行区间可能重叠，合计不等于需求历时/人工工时。有证据时填写等待秒数，否则 NOT_AVAILABLE；缺失时间和 Token 均不按零汇总。
@@ -310,8 +356,16 @@ def _mark_shared_metric_sessions(root: Path, task_id: str, stage: str, project: 
     for other_path, other in _active_metric_markers(root, task_id):
         if other_path == marker or other.get("project") == project:
             continue
-        overlaps = any(set(current.get(key, [])) & set(other.get(key, []))
-                       for key in ("codex_session_ids", "omp_session_files"))
+        overlaps = any(
+            set(current.get(key, [])) & set(other.get(key, []))
+            for key in (
+                "codex_session_ids",
+                "antigravity_conversation_ids",
+                "claude_session_ids",
+                "claude_session_files",
+                "omp_session_files",
+            )
+        )
         if overlaps:
             # 采集源只精确到 session；重叠项目共享同一源时无法把 Token 可靠分摊到项目。
             current["shared_session_overlap"] = True
@@ -328,7 +382,10 @@ def _start_stage_metrics(root: Path, task_id: str, stage: str, started_at: str, 
         _atomic_write_text(document, _metrics_template(task_id))
     marker = _metric_marker_path(root, task_id, stage, project)
     current_codex_sessions = current_codex_session_ids()
-    current_omp_sessions = [] if current_codex_sessions else current_omp_session_files(
+    current_ag_sessions = [] if current_codex_sessions else current_antigravity_conversation_ids()
+    current_claude_ids = [] if (current_codex_sessions or current_ag_sessions) else current_claude_session_ids()
+    current_claude_files = [] if (current_codex_sessions or current_ag_sessions or current_claude_ids) else current_claude_session_files()
+    current_omp_sessions = [] if (current_codex_sessions or current_ag_sessions or current_claude_ids or current_claude_files) else current_omp_session_files(
         command_hints=["metrics-start", task_id]
     )
     if marker.is_file():
@@ -339,13 +396,20 @@ def _start_stage_metrics(root: Path, task_id: str, stage: str, started_at: str, 
         marker_changed = normalized_started_at != active["started_at"]
         active["started_at"] = normalized_started_at
         tracked_codex_sessions = _merge_unique(active.get("codex_session_ids"), current_codex_sessions)
+        tracked_ag_sessions = _merge_unique(active.get("antigravity_conversation_ids"), current_ag_sessions)
+        tracked_claude_ids = _merge_unique(active.get("claude_session_ids"), current_claude_ids)
+        tracked_claude_files = _merge_unique(active.get("claude_session_files"), current_claude_files)
         tracked_omp_sessions = _merge_unique(active.get("omp_session_files"), current_omp_sessions)
-        if tracked_codex_sessions != active.get("codex_session_ids", []):
-            active["codex_session_ids"] = tracked_codex_sessions
-            marker_changed = True
-        if tracked_omp_sessions != active.get("omp_session_files", []):
-            active["omp_session_files"] = tracked_omp_sessions
-            marker_changed = True
+        for field_name, tracked in (
+            ("codex_session_ids", tracked_codex_sessions),
+            ("antigravity_conversation_ids", tracked_ag_sessions),
+            ("claude_session_ids", tracked_claude_ids),
+            ("claude_session_files", tracked_claude_files),
+            ("omp_session_files", tracked_omp_sessions),
+        ):
+            if tracked != active.get(field_name, []):
+                active[field_name] = tracked
+                marker_changed = True
         if marker_changed:
             _atomic_write_text(marker, json.dumps(active, ensure_ascii=False, indent=2) + "\n")
         return {
@@ -354,6 +418,8 @@ def _start_stage_metrics(root: Path, task_id: str, stage: str, started_at: str, 
             "project": project,
             "attempt": active.get("attempt"),
             "codex_session_count": len(tracked_codex_sessions),
+            "antigravity_session_count": len(tracked_ag_sessions),
+            "claude_session_count": len(tracked_claude_ids) + len(tracked_claude_files),
             "omp_session_count": len(tracked_omp_sessions),
         }
     attempts = [int(value) for value in re.findall(r"^## " + re.escape(stage) + r" · 尝试 (\d+)$", _read_text(document), re.MULTILINE)]
@@ -365,6 +431,9 @@ def _start_stage_metrics(root: Path, task_id: str, stage: str, started_at: str, 
         "attempt": max(attempts, default=0) + 1,
         "started_at": started_at,
         "codex_session_ids": current_codex_sessions,
+        "antigravity_conversation_ids": current_ag_sessions,
+        "claude_session_ids": current_claude_ids,
+        "claude_session_files": current_claude_files,
         "omp_session_files": current_omp_sessions,
     }
     _atomic_write_text(marker, json.dumps(active, ensure_ascii=False, indent=2) + "\n")
@@ -375,6 +444,8 @@ def _start_stage_metrics(root: Path, task_id: str, stage: str, started_at: str, 
         "attempt": active["attempt"],
         "started_at": started_at,
         "codex_session_count": len(current_codex_sessions),
+        "antigravity_session_count": len(current_ag_sessions),
+        "claude_session_count": len(current_claude_ids) + len(current_claude_files),
         "omp_session_count": len(current_omp_sessions),
     }
 
@@ -395,9 +466,17 @@ def start_stage_metrics(
         if unfinished:
             raise ValueError("previous stage metrics are unfinished: " + ", ".join(unfinished))
         metric_started_at = _normalize_metric_timestamp(started_at) if started_at else _metric_now()
+        if selected_stage == "S3":
+            document = _metrics_path(root, task_id)
+            content = _read_text(document) if document.is_file() else ""
+            baseline = efficiency_status(task_id, root, min(metric_started_at, _metric_now()))["baseline"]
+            # 已实施的历史需求继续保留缺证据状态；新需求不得跳过实施前基准。
+            if not baseline["valid"] and not re.search(r"^## S3 · 尝试 \d+\s*$", content, re.MULTILINE):
+                raise ValueError("首次 S3 评分基准检查失败，请先完成 S2：" + "；".join(baseline["issues"]))
         result = _start_stage_metrics(root, task_id, selected_stage, metric_started_at, selected_project)
         result["shared_session_overlap"] = _mark_shared_metric_sessions(root, task_id, selected_stage, selected_project)
     result.update({"ok": True, "task_id": task_id})
+    result["efficiency_check"] = efficiency_status(task_id, root, metric_started_at)
     return result
 
 
@@ -474,6 +553,11 @@ def record_stage_metrics(
     omp_agent_dir: Optional[Path] = None,
     project: Optional[str] = None,
     waiting_seconds: Optional[int] = None,
+    antigravity_conversation_ids: Optional[List[str]] = None,
+    antigravity_dir: Optional[Path] = None,
+    claude_session_ids: Optional[List[str]] = None,
+    claude_session_files: Optional[List[str]] = None,
+    claude_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     valid, reason = validate_task_id(task_id)
     if not valid:
@@ -511,16 +595,36 @@ def record_stage_metrics(
     if auto_tokens and not explicit_tokens and active.get("shared_session_overlap"):
         token_source = "NOT_AVAILABLE: overlapping project timers share the same session"
     elif auto_tokens and not explicit_tokens:
-        if omp_session_files is not None and not codex_session_ids:
-            selected_codex_sessions = []
-        else:
-            selected_codex_sessions = _merge_unique(
-                active.get("codex_session_ids"), codex_session_ids, current_codex_session_ids()
-            )
-        if omp_session_files is not None:
+        explicit_any = any([
+            codex_session_ids,
+            antigravity_conversation_ids,
+            claude_session_ids,
+            claude_session_files,
+            omp_session_files,
+        ])
+        if explicit_any:
+            selected_codex_sessions = _merge_unique(codex_session_ids)
+            selected_ag_sessions = _merge_unique(antigravity_conversation_ids)
+            selected_claude_ids = _merge_unique(claude_session_ids)
+            selected_claude_files = _merge_unique(claude_session_files)
             selected_omp_sessions = _merge_unique(omp_session_files)
         else:
-            current_omp_sessions = [] if selected_codex_sessions else current_omp_session_files(
+            selected_codex_sessions = _merge_unique(active.get("codex_session_ids"), current_codex_session_ids())
+            selected_ag_sessions = _merge_unique(
+                active.get("antigravity_conversation_ids"),
+                [] if selected_codex_sessions else current_antigravity_conversation_ids(),
+            )
+            selected_claude_ids = _merge_unique(
+                active.get("claude_session_ids"),
+                [] if (selected_codex_sessions or selected_ag_sessions) else current_claude_session_ids(),
+            )
+            selected_claude_files = _merge_unique(
+                active.get("claude_session_files"),
+                [] if (selected_codex_sessions or selected_ag_sessions or selected_claude_ids) else current_claude_session_files(claude_dir=claude_dir),
+            )
+            current_omp_sessions = [] if (
+                selected_codex_sessions or selected_ag_sessions or selected_claude_ids or selected_claude_files
+            ) else current_omp_session_files(
                 omp_agent_dir=omp_agent_dir,
                 command_hints=["metrics-record", task_id],
             )
@@ -528,10 +632,15 @@ def record_stage_metrics(
         token_collection = collect_runtime_usage(
             active["started_at"],
             ended_at,
-            selected_codex_sessions,
+            selected_codex_sessions or None,
             codex_home or default_codex_home(),
             selected_omp_sessions or None,
             omp_agent_dir,
+            antigravity_conversation_ids=selected_ag_sessions or None,
+            antigravity_dir=antigravity_dir or default_antigravity_dir(),
+            claude_session_ids=selected_claude_ids or None,
+            claude_session_files=selected_claude_files or None,
+            claude_dir=claude_dir or default_claude_dir(),
         )
         if token_collection.get("available"):
             for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "total_tokens"):
@@ -603,6 +712,7 @@ def record_stage_metrics(
         "waiting_seconds": waiting_seconds,
         "efficiency": efficiency,
         "token_source": token_source or "NOT_AVAILABLE",
+        "efficiency_check": efficiency_status(task_id, root, ended_at),
         "tokens": {
             key: values[key]
             for key in ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_tokens", "total_tokens")
@@ -621,6 +731,11 @@ def backfill_stage_metrics(
     force: bool = False,
     omp_session_files: Optional[List[str]] = None,
     omp_agent_dir: Optional[Path] = None,
+    antigravity_conversation_ids: Optional[List[str]] = None,
+    antigravity_dir: Optional[Path] = None,
+    claude_session_ids: Optional[List[str]] = None,
+    claude_session_files: Optional[List[str]] = None,
+    claude_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
     valid, reason = validate_task_id(task_id)
     if not valid:
@@ -632,22 +747,35 @@ def backfill_stage_metrics(
     document = _metrics_path(root, task_id)
     if not document.is_file():
         raise ValueError("metrics document does not exist: " + str(document))
-    if omp_session_files is not None and not codex_session_ids:
-        session_ids = []
-    else:
-        session_ids = _merge_unique(
-            codex_session_ids if codex_session_ids else current_codex_session_ids()
-        )
-    if omp_session_files is not None:
+    explicit_any = any([
+        codex_session_ids,
+        antigravity_conversation_ids,
+        claude_session_ids,
+        claude_session_files,
+        omp_session_files,
+    ])
+    if explicit_any:
+        session_ids = _merge_unique(codex_session_ids)
+        selected_ag_ids = _merge_unique(antigravity_conversation_ids)
+        selected_claude_ids = _merge_unique(claude_session_ids)
+        selected_claude_files = _merge_unique(claude_session_files)
         selected_omp_sessions = _merge_unique(omp_session_files)
     else:
-        selected_omp_sessions = _merge_unique(
-            [] if session_ids else current_omp_session_files(
+        session_ids = _merge_unique(current_codex_session_ids())
+        selected_ag_ids = [] if session_ids else _merge_unique(current_antigravity_conversation_ids())
+        selected_claude_ids = [] if (session_ids or selected_ag_ids) else _merge_unique(current_claude_session_ids())
+        selected_claude_files = [] if (session_ids or selected_ag_ids or selected_claude_ids) else _merge_unique(
+            current_claude_session_files(claude_dir=claude_dir)
+        )
+        selected_omp_sessions = [] if (session_ids or selected_ag_ids or selected_claude_ids or selected_claude_files) else _merge_unique(
+            current_omp_session_files(
                 omp_agent_dir=omp_agent_dir,
                 command_hints=["metrics-backfill", task_id],
             )
         )
     home = codex_home or default_codex_home()
+    ag_home = antigravity_dir or default_antigravity_dir()
+    cl_home = claude_dir or default_claude_dir()
     results = []  # type: List[Dict[str, Any]]
     changed = 0
 
@@ -670,10 +798,15 @@ def backfill_stage_metrics(
         collection = collect_runtime_usage(
             started.group(1),
             ended.group(1),
-            session_ids,
+            session_ids or None,
             home,
             selected_omp_sessions or None,
             omp_agent_dir,
+            antigravity_conversation_ids=selected_ag_ids or None,
+            antigravity_dir=ag_home,
+            claude_session_ids=selected_claude_ids or None,
+            claude_session_files=selected_claude_files or None,
+            claude_dir=cl_home,
         )
         if not collection.get("available"):
             results.append(
@@ -775,6 +908,28 @@ def context(task_id: str, root: Path, project: Optional[str] = None) -> Dict[str
     if not valid:
         raise ValueError(reason)
     state = state_for(task_id, root)
+    ft_doc = fast_track_doc_path(root, task_id)
+    if state.get("_path") is None and ft_doc.is_file():
+        ft = read_fast_track(ft_doc)
+        ref = (MANIFEST.get("fast_track") or {}).get("reference", "workflow/references/fast-track.md")
+        req = [item for item in (ref, str(ft_doc.relative_to(root)).replace("\\", "/")) if (root / item).is_file()]
+        return {
+            "task_id": task_id,
+            "mode": "fast-track",
+            "fast_track": ft,
+            "stage": None,
+            "stage_name": "Fast-Track 轻轨",
+            "project": None if ft.get("project") in ("", "无") else ft.get("project"),
+            "runnable": ft.get("status") == "ACTIVE",
+            "route_status": "READY" if ft.get("status") == "ACTIVE" else "COMPLETE",
+            "state": ft.get("status"),
+            "required": req,
+            "missing": [],
+            "references_on_demand": [],
+            "estimated_guidance_characters": len(_read_text(root / ref)) if (root / ref).is_file() else 0,
+            "estimated_total_file_characters": sum(len(_read_text(root / p)) for p in req),
+            "stage_budget_characters": MANIFEST["context_budgets"]["stage_instruction_characters"],
+        }
     route = select_route(state, project)
     stage = route["stage"]
     definition = stage_definition(stage) if stage else {}
@@ -823,6 +978,7 @@ def context(task_id: str, root: Path, project: Optional[str] = None) -> Dict[str
         "estimated_total_file_characters": total_characters,
         "stage_budget_characters": MANIFEST["context_budgets"]["stage_instruction_characters"],
         "delivery": check_delivery(task_id, root, state),
+        "efficiency_check": efficiency_status(task_id, root),
         "lifecycle": read_lifecycle(
             _read_text(root / state["_path"]) if state.get("_path") else "",
             state.get("stage") or state.get("环节"), state.get("status") or state.get("状态"),
@@ -883,6 +1039,13 @@ def doctor(root: Path) -> Dict[str, Any]:
         errors.append("manifest metrics.collector is missing")
     else:
         checked.append(metrics["collector"])
+    ft_cfg = MANIFEST.get("fast_track")
+    if isinstance(ft_cfg, dict):
+        ft_ref = ft_cfg.get("reference")
+        if not isinstance(ft_ref, str) or not (root / ft_ref).is_file():
+            errors.append("missing fast_track reference: " + str(ft_ref))
+        else:
+            checked.append(ft_ref)
     project_index = root / "config" / "projects" / "index.json"
     if not project_index.is_file():
         warnings.append("structured project index not found; S1 falls back to config/projects.md")
@@ -905,6 +1068,12 @@ def doctor(root: Path) -> Dict[str, Any]:
                     verification = detail_data.get("verification")
                     advisory_verification = detail_data.get("advisory_verification", [])
                     request_form_generation = detail_data.get("request_form_generation")
+                    delivery_policy = detail_data.get("delivery_policy", {})
+                    if not isinstance(delivery_policy, dict) or any(
+                        not isinstance(delivery_policy.get(field, True), bool)
+                        for field in ("skip_changelog", "skip_readme", "exclude_test_files", "exclude_document_files")
+                    ):
+                        errors.append("{} delivery_policy must contain boolean settings".format(project["name"]))
                     if not isinstance(verification, list) or not all(isinstance(command, str) and command.strip() for command in verification):
                         errors.append("{} verification must be a list of commands".format(project["name"]))
                     if not isinstance(advisory_verification, list) or not all(isinstance(command, str) and command.strip() for command in advisory_verification):
@@ -938,11 +1107,20 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--workspace", default=str(ROOT))
     sub = parser.add_subparsers(dest="command", required=True)
+    submission = sub.add_parser("submission-check")
+    submission.add_argument("--project", required=True)
+    submission.add_argument("--repo", required=True)
+    selection = submission.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--staged", action="store_true")
+    selection.add_argument("--base")
+    submission.add_argument("--head", default="HEAD")
     validate = sub.add_parser("validate-id")
     validate.add_argument("task_id")
     show = sub.add_parser("context")
     show.add_argument("task_id")
     show.add_argument("--project", help="精确选择项目；默认选择最早可执行项目")
+    score_check = sub.add_parser("efficiency-check")
+    score_check.add_argument("task_id")
     rework_check = sub.add_parser("rework-check")
     rework_check.add_argument("task_id")
     rework = sub.add_parser("rework-record")
@@ -978,6 +1156,11 @@ def main(argv: Optional[List[str]] = None) -> int:
     metric.add_argument("--token-source")
     metric.add_argument("--codex-session-id", action="append", help="覆盖或补充自动采集的 Codex session UUID")
     metric.add_argument("--codex-home", help="Codex 数据目录，默认使用 CODEX_HOME 或当前用户 .codex")
+    metric.add_argument("--antigravity-conversation-id", action="append", help="覆盖或补充自动采集的 Antigravity conversation UUID")
+    metric.add_argument("--antigravity-dir", help="Antigravity 数据目录，默认使用 ANTIGRAVITY_APP_DATA_DIR 或 ~/.gemini/antigravity")
+    metric.add_argument("--claude-session-id", action="append", help="显式指定 Claude Code session UUID，可重复")
+    metric.add_argument("--claude-session-file", action="append", help="显式指定 Claude Code session JSONL，可重复")
+    metric.add_argument("--claude-dir", help="Claude Code 数据目录，默认使用 CLAUDE_CONFIG_DIR 或 ~/.claude")
     metric.add_argument("--omp-session-file", action="append", help="显式指定 OMP 主 session JSONL，可重复")
     metric.add_argument("--omp-agent-dir", help="OMP agent 数据目录，默认使用 PI_CODING_AGENT_DIR 或当前用户 .omp/agent")
     metric.add_argument("--no-auto-tokens", action="store_true", help="禁用本次 session Token 自动采集")
@@ -991,10 +1174,51 @@ def main(argv: Optional[List[str]] = None) -> int:
     backfill.add_argument("--stage", action="append", choices=STAGES, help="只回填指定阶段，可重复")
     backfill.add_argument("--codex-session-id", action="append", help="提供历史阶段对应的 Codex session UUID，可重复")
     backfill.add_argument("--codex-home", help="Codex 数据目录，默认使用 CODEX_HOME 或当前用户 .codex")
+    backfill.add_argument("--antigravity-conversation-id", action="append", help="提供历史阶段对应的 Antigravity conversation UUID，可重复")
+    backfill.add_argument("--antigravity-dir", help="Antigravity 数据目录，默认使用 ANTIGRAVITY_APP_DATA_DIR 或 ~/.gemini/antigravity")
+    backfill.add_argument("--claude-session-id", action="append", help="提供历史阶段对应的 Claude Code session UUID，可重复")
+    backfill.add_argument("--claude-session-file", action="append", help="提供历史阶段对应的 Claude Code session JSONL，可重复")
+    backfill.add_argument("--claude-dir", help="Claude Code 数据目录，默认使用 CLAUDE_CONFIG_DIR 或 ~/.claude")
     backfill.add_argument("--omp-session-file", action="append", help="提供历史阶段对应的 OMP 主 session JSONL，可重复")
     backfill.add_argument("--omp-agent-dir", help="OMP agent 数据目录，默认使用 PI_CODING_AGENT_DIR 或当前用户 .omp/agent")
     backfill.add_argument("--dry-run", action="store_true")
     backfill.add_argument("--force", action="store_true", help="覆盖已有精确 Token 值")
+    summary_cmd = sub.add_parser("metrics-summary", help="输出阶段耗时、S4 阻塞率、返工类型与多端精确 Token 覆盖的核心观测摘要")
+    summary_cmd.add_argument("task_id", nargs="?", help="指定单个需求 id；省略或配合 --all 汇总整个工作区")
+    summary_cmd.add_argument("--all", action="store_true", help="汇总整个工作区所有需求")
+    sync_cmd = sub.add_parser("sync-merged", help="扫描已合入目标主干但未归档的需求，支持一键归档与安全清理干净 worktree")
+    sync_cmd.add_argument("--task", action="append", help="仅检查指定需求 id，可重复")
+    sync_cmd.add_argument("--apply", action="store_true", help="执行归档写入 state.md（默认只读 dry-run）")
+    sync_cmd.add_argument("--clean-worktrees", action="store_true", help="配合 --apply 非强制移除干净且确认归属的工作流 worktree")
+    sync_cmd.add_argument("--fetch", action="store_true", help="检查前对涉及仓库执行一次 git fetch origin --prune")
+    ft_cmd = sub.add_parser("fast-track", help="轻轨模式（只读排查 / <=10 行热修 / 一次性脚本单文件闭环）")
+    ft_sub = ft_cmd.add_subparsers(dest="ft_action", required=True)
+    ft_start = ft_sub.add_parser("start")
+    ft_start.add_argument("task_id")
+    ft_start.add_argument("--kind", required=True, choices=("readonly", "hotfix", "ops_script"))
+    ft_start.add_argument("--summary", required=True)
+    ft_start.add_argument("--project")
+    ft_start.add_argument("--started-at")
+    ft_close = ft_sub.add_parser("close")
+    ft_close.add_argument("task_id")
+    ft_close.add_argument("--outcome", required=True, choices=("PASS", "BLOCKED", "CANCELLED", "ESCALATED"))
+    ft_close.add_argument("--summary", required=True)
+    ft_close.add_argument("--verification", required=True)
+    ft_close.add_argument("--changed-lines", type=int)
+    ft_close.add_argument("--note")
+    ft_close.add_argument("--no-auto-tokens", action="store_true")
+    ft_close.add_argument("--codex-session-id", action="append")
+    ft_close.add_argument("--codex-home")
+    ft_close.add_argument("--antigravity-conversation-id", action="append")
+    ft_close.add_argument("--antigravity-dir")
+    ft_close.add_argument("--claude-session-id", action="append")
+    ft_close.add_argument("--claude-session-file", action="append")
+    ft_close.add_argument("--claude-dir")
+    ft_close.add_argument("--omp-session-file", action="append")
+    ft_close.add_argument("--omp-agent-dir")
+    ft_esc = ft_sub.add_parser("escalate")
+    ft_esc.add_argument("task_id")
+    ft_esc.add_argument("--reason")
     transition = sub.add_parser("can-transition")
     transition.add_argument("current", choices=STAGES)
     transition.add_argument("target", choices=STAGES)
@@ -1002,6 +1226,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
     root = Path(args.workspace).resolve()
     try:
+        if args.command == "submission-check":
+            payload = check_submission(root, args.project, Path(args.repo).resolve(), args.staged, args.base, args.head)
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0 if payload["ok"] else 2
         if args.command == "validate-id":
             valid, reason = validate_task_id(args.task_id)
             payload = {"ok": valid, "task_id": args.task_id, "error": reason or None}
@@ -1011,6 +1239,13 @@ def main(argv: Optional[List[str]] = None) -> int:
             payload = context(args.task_id, root, args.project)
             print(json.dumps(payload, ensure_ascii=False, indent=2))
             return 0
+        if args.command == "efficiency-check":
+            valid, reason = validate_task_id(args.task_id)
+            if not valid:
+                raise ValueError(reason)
+            payload = efficiency_status(args.task_id, root)
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 0 if payload["status"] == "SCORED" else 2
         if args.command == "rework-check":
             payload = check_rework(args.task_id, root)
             print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -1066,6 +1301,11 @@ def main(argv: Optional[List[str]] = None) -> int:
                 Path(args.omp_agent_dir).resolve() if args.omp_agent_dir else None,
                 args.project,
                 args.waiting_seconds,
+                antigravity_conversation_ids=args.antigravity_conversation_id,
+                antigravity_dir=Path(args.antigravity_dir).resolve() if args.antigravity_dir else None,
+                claude_session_ids=args.claude_session_id,
+                claude_session_files=args.claude_session_file,
+                claude_dir=Path(args.claude_dir).resolve() if args.claude_dir else None,
             )
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
@@ -1080,7 +1320,61 @@ def main(argv: Optional[List[str]] = None) -> int:
                 force=args.force,
                 omp_session_files=args.omp_session_file,
                 omp_agent_dir=Path(args.omp_agent_dir).resolve() if args.omp_agent_dir else None,
+                antigravity_conversation_ids=args.antigravity_conversation_id,
+                antigravity_dir=Path(args.antigravity_dir).resolve() if args.antigravity_dir else None,
+                claude_session_ids=args.claude_session_id,
+                claude_session_files=args.claude_session_file,
+                claude_dir=Path(args.claude_dir).resolve() if args.claude_dir else None,
             )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "metrics-summary":
+            target_id = None if args.all else args.task_id
+            result = summarize_metrics(root, target_id)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "sync-merged":
+            result = sync_merged(
+                root,
+                task_ids=args.task,
+                apply=args.apply,
+                clean_worktrees=args.clean_worktrees,
+                fetch=args.fetch,
+            )
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "fast-track":
+            if args.ft_action == "start":
+                result = start_fast_track(
+                    args.task_id,
+                    root,
+                    kind=args.kind,
+                    summary=args.summary,
+                    project=args.project,
+                    started_at=args.started_at,
+                )
+            elif args.ft_action == "close":
+                result = close_fast_track(
+                    args.task_id,
+                    root,
+                    outcome=args.outcome,
+                    verification=args.verification,
+                    summary=args.summary,
+                    changed_lines=args.changed_lines,
+                    note=args.note,
+                    auto_tokens=not args.no_auto_tokens,
+                    codex_session_ids=args.codex_session_id,
+                    codex_home=Path(args.codex_home).resolve() if args.codex_home else None,
+                    antigravity_conversation_ids=args.antigravity_conversation_id,
+                    antigravity_dir=Path(args.antigravity_dir).resolve() if args.antigravity_dir else None,
+                    claude_session_ids=args.claude_session_id,
+                    claude_session_files=args.claude_session_file,
+                    claude_dir=Path(args.claude_dir).resolve() if args.claude_dir else None,
+                    omp_session_files=args.omp_session_file,
+                    omp_agent_dir=Path(args.omp_agent_dir).resolve() if args.omp_agent_dir else None,
+                )
+            else:
+                result = escalate_fast_track(args.task_id, root, reason=args.reason)
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if args.command == "can-transition":

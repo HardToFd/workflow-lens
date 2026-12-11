@@ -14,7 +14,6 @@
     "npm run typecheck",
     "npm test"
   ],
-  "advisory_verification": [],
   "branch_model": {
     "base": "origin/main",
     "feature": "feature/<id>",
@@ -32,5 +31,11 @@
     "R2": "gate_b",
     "R3": "gate_b"
   },
-  "process_artifacts_in_repository": false
+  "process_artifacts_in_repository": false,
+  "delivery_policy": {
+    "skip_changelog": true,
+    "skip_readme": true,
+    "exclude_test_files": true,
+    "exclude_document_files": true
+  }
 }
